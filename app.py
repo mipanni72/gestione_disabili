@@ -1,20 +1,46 @@
-from flask import Flask, request, jsonify
-from flask_sqlalchemy import SQLAlchemy
+from flask import Flask, jsonify, request
 from flask_cors import CORS
+from flask_sqlalchemy import SQLAlchemy
+import firebase_admin
+from firebase_admin import credentials, firestore
 import os
 
 app = Flask(__name__)
 CORS(app, resources={r"/*": {"origins": "*"}})  # Abilita CORS per tutti
 
 # Configurazione database SQLite (per ora, possiamo cambiarlo in PostgreSQL sul cloud)
-import os
-
-app.config['SQLALCHEMY_DATABASE_URI'] = os.environ.get('DATABASE_URL')
+app.config['SQLALCHEMY_DATABASE_URI'] = os.environ.get('DATABASE_URL', 'sqlite:///personas.db')
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 
 db = SQLAlchemy(app)
 
 print(f"📌 Database in uso: {app.config['SQLALCHEMY_DATABASE_URI']}")
+
+firebase_client = None
+
+
+def get_firestore_client():
+    global firebase_client
+
+    if firebase_client:
+        return firebase_client
+
+    credentials_path = os.environ.get('FIREBASE_CREDENTIALS') or os.environ.get('GOOGLE_APPLICATION_CREDENTIALS')
+
+    try:
+        if not firebase_admin._apps:
+            if credentials_path:
+                cred = credentials.Certificate(credentials_path)
+                firebase_admin.initialize_app(cred)
+            else:
+                firebase_admin.initialize_app()
+
+        firebase_client = firestore.client()
+    except Exception as exc:  # pragma: no cover - dipende dall'ambiente
+        app.logger.error("Impossibile inizializzare Firebase/Firestore: %s", exc)
+        firebase_client = None
+
+    return firebase_client
 
 # 🔍 **DEBUG: Verifica Connessione al Database**
 @app.before_request
@@ -185,7 +211,107 @@ def elimina_persona(id):
     db.session.commit()
     return jsonify({'message': 'Persona eliminata con successo'})
 
-import os
+
+@app.route('/api/books', methods=['POST'])
+def crea_libro():
+    client = get_firestore_client()
+    if not client:
+        return jsonify({'error': 'Firebase/Firestore non configurato'}), 503
+
+    payload = request.get_json() or {}
+    titolo = (payload.get('titolo') or '').strip()
+    autore = (payload.get('autore') or '').strip()
+
+    if not titolo or not autore:
+        return jsonify({'error': 'titolo e autore sono obbligatori'}), 400
+
+    libro = {
+        'titolo': titolo,
+        'autore': autore,
+        'anno': payload.get('anno'),
+        'isbn': payload.get('isbn'),
+        'descrizione': payload.get('descrizione'),
+    }
+
+    doc_ref = client.collection('libri').document()
+    doc_ref.set(libro)
+
+    return jsonify({'id': doc_ref.id, **libro}), 201
+
+
+@app.route('/api/books', methods=['GET'])
+def lista_libri():
+    client = get_firestore_client()
+    if not client:
+        return jsonify({'error': 'Firebase/Firestore non configurato'}), 503
+
+    query_param = request.args.get('q', '').strip().lower()
+    libri = []
+
+    for doc in client.collection('libri').stream():
+        libro = doc.to_dict() or {}
+        libro['id'] = doc.id
+
+        if query_param:
+            testo = f"{libro.get('titolo', '')} {libro.get('autore', '')}".lower()
+            if query_param not in testo:
+                continue
+
+        libri.append(libro)
+
+    return jsonify(libri)
+
+
+@app.route('/api/books/<string:book_id>', methods=['GET'])
+def dettaglio_libro(book_id):
+    client = get_firestore_client()
+    if not client:
+        return jsonify({'error': 'Firebase/Firestore non configurato'}), 503
+
+    doc = client.collection('libri').document(book_id).get()
+    if not doc.exists:
+        return jsonify({'error': 'Libro non trovato'}), 404
+
+    libro = doc.to_dict() or {}
+    libro['id'] = doc.id
+    return jsonify(libro)
+
+
+@app.route('/api/books/<string:book_id>', methods=['PATCH', 'PUT'])
+def aggiorna_libro(book_id):
+    client = get_firestore_client()
+    if not client:
+        return jsonify({'error': 'Firebase/Firestore non configurato'}), 503
+
+    payload = request.get_json() or {}
+    if not payload:
+        return jsonify({'error': 'Dati aggiornamento mancanti'}), 400
+
+    doc_ref = client.collection('libri').document(book_id)
+    doc = doc_ref.get()
+    if not doc.exists:
+        return jsonify({'error': 'Libro non trovato'}), 404
+
+    doc_ref.update(payload)
+
+    libro = doc_ref.get().to_dict() or {}
+    libro['id'] = doc_ref.id
+    return jsonify(libro)
+
+
+@app.route('/api/books/<string:book_id>', methods=['DELETE'])
+def elimina_libro(book_id):
+    client = get_firestore_client()
+    if not client:
+        return jsonify({'error': 'Firebase/Firestore non configurato'}), 503
+
+    doc_ref = client.collection('libri').document(book_id)
+    if not doc_ref.get().exists:
+        return jsonify({'error': 'Libro non trovato'}), 404
+
+    doc_ref.delete()
+    return jsonify({'message': 'Libro eliminato con successo'})
+
 
 if __name__ == "__main__":
     app.run(debug=True, port=5000)
